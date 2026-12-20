@@ -269,6 +269,18 @@ def parse_local_sarscov2_benchmark(bench_dir: Path, cutoff: float = 4.5) -> List
     return records
 
 
+def _pick_col(df: pd.DataFrame, candidates: List[str], required: bool = True) -> Optional[str]:
+    lower_map = {c.lower(): c for c in df.columns}
+    for cand in candidates:
+        if cand in df.columns:
+            return cand
+        if cand.lower() in lower_map:
+            return lower_map[cand.lower()]
+    if required:
+        raise KeyError(f"None of {candidates} found in SAbDab columns: {list(df.columns)}")
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(description="Curate Ab-Ag complexes for Epitope-Paratope Co-Prediction.")
     parser.add_argument("--out", type=Path, default=Path("research_ab_epitope/data/complexes.jsonl"))
@@ -289,10 +301,23 @@ def main():
     # 2. SAbDab complexes
     if args.max_sabdab > 0:
         df = fetch_sabdab_summary(args.sabdab_tsv)
-        df = df[df["antigen_type"].astype(str).str.contains("protein", case=False, na=False)]
-        df = df[df["Hchain"].notna() & df["Lchain"].notna() & df["antigen_chain"].notna()]
-        df["res_num"] = pd.to_numeric(df["resolution"], errors="coerce")
-        df = df[df["res_num"] <= args.max_res].drop_duplicates(subset=["pdb", "Hchain", "Lchain"])
+        col_pdb = _pick_col(df, ["pdb", "pdb_id", "entry_id", "structure_id"])
+        col_h = _pick_col(df, ["Hchain", "h_chain", "heavy_chain", "chain_heavy"])
+        col_l = _pick_col(df, ["Lchain", "l_chain", "light_chain", "chain_light"])
+        col_ag = _pick_col(df, ["antigen_chain", "ag_chain", "antigen_chains"])
+        col_ag_type = _pick_col(df, ["antigen_type", "ag_type"], required=False)
+        col_res = _pick_col(df, ["resolution", "res"], required=False)
+        col_date = _pick_col(df, ["date", "release_date", "deposition_date"], required=False)
+
+        if col_ag_type:
+            df = df[df[col_ag_type].astype(str).str.contains("protein", case=False, na=False)]
+        df = df[df[col_h].notna() & df[col_l].notna() & df[col_ag].notna()]
+        if col_res:
+            df["res_num"] = pd.to_numeric(df[col_res], errors="coerce")
+            df = df[df["res_num"] <= args.max_res]
+        else:
+            df["res_num"] = np.nan
+        df = df.drop_duplicates(subset=[col_pdb, col_h, col_l])
 
         pdb_cache = args.out.parent / "pdb_cache"
         pdb_cache.mkdir(parents=True, exist_ok=True)
@@ -300,7 +325,7 @@ def main():
         for _, row in df.iterrows():
             if count >= args.max_sabdab:
                 break
-            pdb_id = str(row["pdb"]).lower()
+            pdb_id = str(row[col_pdb]).strip().lower()
             pdb_file = pdb_cache / f"{pdb_id}.pdb"
             if not pdb_file.exists():
                 try:
@@ -312,15 +337,17 @@ def main():
                 except Exception:
                     continue
             pdb_text = pdb_file.read_text(encoding="utf-8", errors="ignore")
-            ag_chains = [c.strip() for c in str(row["antigen_chain"]).split("|") if c.strip()]
+            ag_chains = [c.strip() for c in str(row[col_ag]).replace(",", "|").split("|") if c.strip()]
+            h_ch = str(row[col_h]).strip()
+            l_ch = str(row[col_l]).strip()
             rec = build_complex_record(
-                complex_id=f"sabdab_{pdb_id}_{row['Hchain']}{row['Lchain']}",
+                complex_id=f"sabdab_{pdb_id}_{h_ch}{l_ch}",
                 pdb_text=pdb_text,
                 ag_chains=ag_chains,
-                h_chain=str(row["Hchain"]).strip(),
-                l_chain=str(row["Lchain"]).strip(),
-                date=str(row.get("date", "")),
-                resolution=float(row["res_num"]),
+                h_chain=h_ch,
+                l_chain=l_ch,
+                date=str(row.get(col_date, "")) if col_date else "",
+                resolution=float(row["res_num"]) if pd.notna(row["res_num"]) else None,
                 cutoff=args.cutoff,
             )
             if rec is not None:
