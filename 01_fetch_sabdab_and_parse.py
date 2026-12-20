@@ -1,0 +1,334 @@
+"""
+Phase 1a: Fetch SAbDab metadata, parse 3D PDB/mmCIF antibody-antigen complexes,
+and compute heavy-atom contact labels (<= 4.5 A) for Epitope and Paratope.
+
+Supports both SAbDab downloads and local bcell_conformational_benchmark archives
+(e.g. SARS-CoV-2-nAbs.zip and PDB/PDB*.zip).
+"""
+
+import argparse
+import io
+import json
+import os
+import zipfile
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+import pandas as pd
+import urllib.request
+from scipy.spatial.distance import cdist
+
+SABDAB_SUMMARY_URL = "https://opig.stats.ox.ac.uk/webapps/sabdab-sabdab/sabdab/summary/all/"
+SABDAB_PDB_URL = "https://opig.stats.ox.ac.uk/webapps/sabdab-sabdab/sabdab/pdb/{pdb_id}/"
+
+AA3_TO_1 = {
+    "ALA": "A", "ARG": "R", "ASN": "N", "ASP": "D", "CYS": "C",
+    "GLN": "Q", "GLU": "E", "GLY": "G", "HIS": "H", "ILE": "I",
+    "LEU": "L", "LYS": "K", "MET": "M", "PHE": "F", "PRO": "P",
+    "SER": "S", "THR": "T", "TRP": "W", "TYR": "Y", "VAL": "V",
+    "MSE": "M",
+}
+
+
+def parse_pdb_heavy_atoms(pdb_text: str) -> Dict[str, List[dict]]:
+    """
+    Parse ATOM records from PDB text into per-chain residue lists with heavy-atom coordinates.
+    Works without external dependencies so it runs in lightweight environments.
+    """
+    chains: Dict[str, Dict[Tuple[str, str], dict]] = {}
+    for line in pdb_text.splitlines():
+        if not line.startswith("ATOM  "):
+            continue
+        atom_name = line[12:16].strip()
+        # Skip hydrogen atoms
+        element = line[76:78].strip() if len(line) >= 78 else ""
+        if element == "H" or atom_name.startswith("H"):
+            continue
+
+        alt_loc = line[16]
+        if alt_loc not in (" ", "A"):
+            continue
+
+        res_name = line[17:20].strip()
+        if res_name not in AA3_TO_1:
+            continue
+
+        chain_id = line[21]
+        res_seq = line[22:26].strip()
+        i_code = line[26].strip()
+        res_key = (res_seq, i_code)
+
+        try:
+            x = float(line[30:38])
+            y = float(line[38:46])
+            z = float(line[46:54])
+        except ValueError:
+            continue
+
+        chain_dict = chains.setdefault(chain_id, {})
+        if res_key not in chain_dict:
+            chain_dict[res_key] = {
+                "aa": AA3_TO_1[res_name],
+                "res_id": f"{res_seq}{i_code}",
+                "coords": [],
+                "ca": None,
+            }
+        chain_dict[res_key]["coords"].append([x, y, z])
+        if atom_name == "CA":
+            chain_dict[res_key]["ca"] = [x, y, z]
+
+    result: Dict[str, List[dict]] = {}
+    for cid, res_map in chains.items():
+        residues = []
+        for res in res_map.values():
+            coords = np.asarray(res["coords"], dtype=np.float32)
+            ca = res["ca"] if res["ca"] is not None else coords.mean(axis=0).tolist()
+            residues.append({
+                "aa": res["aa"],
+                "res_id": res["res_id"],
+                "coords": coords,
+                "ca": [float(v) for v in ca],
+            })
+        if residues:
+            result[cid] = residues
+    return result
+
+
+def compute_contact_labels(
+    ag_residues: List[dict],
+    ab_residues: List[dict],
+    cutoff: float = 4.5,
+) -> Tuple[List[int], List[int]]:
+    """
+    Compute binary Epitope (antigen) and Paratope (antibody) labels using
+    heavy-atom minimum distance <= cutoff Angstroms.
+    """
+    if not ag_residues or not ab_residues:
+        return [], []
+
+    ag_atoms = np.vstack([r["coords"] for r in ag_residues])
+    ab_atoms = np.vstack([r["coords"] for r in ab_residues])
+
+    ag_res_idx = np.concatenate([
+        np.full(len(r["coords"]), i, dtype=np.int32)
+        for i, r in enumerate(ag_residues)
+    ])
+    ab_res_idx = np.concatenate([
+        np.full(len(r["coords"]), i, dtype=np.int32)
+        for i, r in enumerate(ab_residues)
+    ])
+
+    dists = cdist(ag_atoms, ab_atoms)
+    contact_ag, contact_ab = np.where(dists <= cutoff)
+
+    epitope = np.zeros(len(ag_residues), dtype=int)
+    paratope = np.zeros(len(ab_residues), dtype=int)
+    if len(contact_ag) > 0:
+        epitope[np.unique(ag_res_idx[contact_ag])] = 1
+        paratope[np.unique(ab_res_idx[contact_ab])] = 1
+
+    return epitope.tolist(), paratope.tolist()
+
+
+def infer_cdr_mask(seq: str, is_heavy: bool = True) -> List[int]:
+    """
+    Annotate framework (0) vs CDR1 (1), CDR2 (2), CDR3 (3) regions.
+    Uses abnumber (IMGT) if installed, otherwise falls back to conserved Cys/Trp motif heuristics.
+    """
+    try:
+        from abnumber import Chain  # type: ignore
+
+        chain = Chain(seq, scheme="imgt")
+        mask = []
+        for pos, _ in chain:
+            if pos.is_in_cdr():
+                name = pos.get_region()
+                if "1" in name:
+                    mask.append(1)
+                elif "2" in name:
+                    mask.append(2)
+                else:
+                    mask.append(3)
+            else:
+                mask.append(0)
+        if len(mask) == len(seq):
+            return mask
+    except Exception:
+        pass
+
+    # Lightweight IMGT-approximate fallback based on standard VH/VL positional spans
+    n = len(seq)
+    mask = [0] * n
+    if is_heavy:
+        spans = [(26, 38, 1), (55, 65, 2), (104, 117, 3)]
+    else:
+        spans = [(26, 38, 1), (55, 65, 2), (104, 115, 3)]
+    for start, end, label in spans:
+        for i in range(max(0, start - 1), min(n, end)):
+            mask[i] = label
+    return mask
+
+
+def build_complex_record(
+    complex_id: str,
+    pdb_text: str,
+    ag_chains: List[str],
+    h_chain: str,
+    l_chain: str,
+    date: str = "",
+    resolution: Optional[float] = None,
+    cutoff: float = 4.5,
+) -> Optional[dict]:
+    """Extract sequences, CDR masks, and contact labels for one Ab-Ag complex."""
+    parsed = parse_pdb_heavy_atoms(pdb_text)
+    ag_res = []
+    for cid in ag_chains:
+        ag_res.extend(parsed.get(cid, []))
+
+    h_res = parsed.get(h_chain, [])
+    l_res = parsed.get(l_chain, [])
+    ab_res = h_res + l_res
+
+    if len(ag_res) < 15 or len(h_res) < 60:
+        return None
+
+    epitope, paratope = compute_contact_labels(ag_res, ab_res, cutoff=cutoff)
+    if sum(epitope) == 0 or sum(paratope) == 0:
+        return None
+
+    ag_seq = "".join(r["aa"] for r in ag_res)
+    h_seq = "".join(r["aa"] for r in h_res)
+    l_seq = "".join(r["aa"] for r in l_res)
+    cdr_mask = infer_cdr_mask(h_seq, is_heavy=True) + infer_cdr_mask(l_seq, is_heavy=False)
+
+    return {
+        "complex_id": complex_id,
+        "date": date,
+        "resolution": resolution,
+        "ag_seq": ag_seq,
+        "h_seq": h_seq,
+        "l_seq": l_seq,
+        "ab_seq": h_seq + l_seq,
+        "cdr_mask": cdr_mask,
+        "epitope_labels": epitope,
+        "paratope_labels": paratope,
+        "ag_ca": [r["ca"] for r in ag_res],
+    }
+
+
+def fetch_sabdab_summary(out_tsv: Path) -> pd.DataFrame:
+    """Download or load cached SAbDab summary TSV."""
+    if out_tsv.exists():
+        return pd.read_csv(out_tsv, sep="\t")
+    print(f"Downloading SAbDab summary from {SABDAB_SUMMARY_URL} ...")
+    with urllib.request.urlopen(SABDAB_SUMMARY_URL, timeout=120) as resp:
+        text = resp.read().decode("utf-8", errors="ignore")
+    out_tsv.parent.mkdir(parents=True, exist_ok=True)
+    out_tsv.write_text(text, encoding="utf-8")
+    return pd.read_csv(io.StringIO(text), sep="\t")
+
+
+def parse_local_sarscov2_benchmark(bench_dir: Path, cutoff: float = 4.5) -> List[dict]:
+    """Parse local bcell_conformational_benchmark/SARS-CoV-2-nAbs.zip + List_nAbs_SARS-CoV-2.csv."""
+    csv_path = bench_dir / "List_nAbs_SARS-CoV-2.csv"
+    zip_path = bench_dir / "SARS-CoV-2-nAbs.zip"
+    if not csv_path.exists() or not zip_path.exists():
+        return []
+
+    df = pd.read_csv(csv_path)
+    records = []
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        names_lower = {Path(n).stem.lower(): n for n in zf.namelist() if n.endswith(".pdb")}
+        for _, row in df.iterrows():
+            pdb_raw = str(row["PDBCode"]).strip()
+            pdb_base = pdb_raw.split("_")[0].lower()
+            if pdb_base not in names_lower:
+                continue
+            hl = str(row["HL"]).strip()
+            if len(hl) < 2:
+                continue
+            ag_chain = str(row["Chain Spike"]).strip()
+            pdb_text = zf.read(names_lower[pdb_base]).decode("utf-8", errors="ignore")
+            rec = build_complex_record(
+                complex_id=f"sarscov2_{pdb_raw}_{row['Antibody Type']}",
+                pdb_text=pdb_text,
+                ag_chains=[ag_chain],
+                h_chain=hl[0],
+                l_chain=hl[1],
+                date="2020-2021",
+                cutoff=cutoff,
+            )
+            if rec is not None:
+                rec["antibody_name"] = str(row["Antibody Type"])
+                records.append(rec)
+    return records
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Curate Ab-Ag complexes for Epitope-Paratope Co-Prediction.")
+    parser.add_argument("--out", type=Path, default=Path("research_ab_epitope/data/complexes.jsonl"))
+    parser.add_argument("--sabdab_tsv", type=Path, default=Path("research_ab_epitope/data/sabdab_summary_all.tsv"))
+    parser.add_argument("--local_bench", type=Path, default=Path("bcell_conformational_benchmark"))
+    parser.add_argument("--max_sabdab", type=int, default=500, help="Max SAbDab PDBs to download (0 to skip)")
+    parser.add_argument("--max_res", type=float, default=3.0, help="Max PDB resolution in Angstroms")
+    parser.add_argument("--cutoff", type=float, default=4.5, help="Heavy-atom contact distance cutoff")
+    args = parser.parse_args()
+
+    records: List[dict] = []
+
+    # 1. Local SARS-CoV-2 nAbs complexes (for benchmarking & Case Study)
+    local_recs = parse_local_sarscov2_benchmark(args.local_bench, cutoff=args.cutoff)
+    print(f"Parsed {len(local_recs)} complexes from local SARS-CoV-2 benchmark.")
+    records.extend(local_recs)
+
+    # 2. SAbDab complexes
+    if args.max_sabdab > 0:
+        df = fetch_sabdab_summary(args.sabdab_tsv)
+        df = df[df["antigen_type"].astype(str).str.contains("protein", case=False, na=False)]
+        df = df[df["Hchain"].notna() & df["Lchain"].notna() & df["antigen_chain"].notna()]
+        df["res_num"] = pd.to_numeric(df["resolution"], errors="coerce")
+        df = df[df["res_num"] <= args.max_res].drop_duplicates(subset=["pdb", "Hchain", "Lchain"])
+
+        pdb_cache = args.out.parent / "pdb_cache"
+        pdb_cache.mkdir(parents=True, exist_ok=True)
+        count = 0
+        for _, row in df.iterrows():
+            if count >= args.max_sabdab:
+                break
+            pdb_id = str(row["pdb"]).lower()
+            pdb_file = pdb_cache / f"{pdb_id}.pdb"
+            if not pdb_file.exists():
+                try:
+                    with urllib.request.urlopen(SABDAB_PDB_URL.format(pdb_id=pdb_id), timeout=30) as r:
+                        if r.status != 200:
+                            continue
+                        pdb_file.write_text(r.read().decode("utf-8", errors="ignore"), encoding="utf-8")
+                except Exception:
+                    continue
+            pdb_text = pdb_file.read_text(encoding="utf-8", errors="ignore")
+            ag_chains = [c.strip() for c in str(row["antigen_chain"]).split("|") if c.strip()]
+            rec = build_complex_record(
+                complex_id=f"sabdab_{pdb_id}_{row['Hchain']}{row['Lchain']}",
+                pdb_text=pdb_text,
+                ag_chains=ag_chains,
+                h_chain=str(row["Hchain"]).strip(),
+                l_chain=str(row["Lchain"]).strip(),
+                date=str(row.get("date", "")),
+                resolution=float(row["res_num"]),
+                cutoff=args.cutoff,
+            )
+            if rec is not None:
+                records.append(rec)
+                count += 1
+        print(f"Parsed {count} complexes from SAbDab.")
+
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    with open(args.out, "w", encoding="utf-8") as f:
+        for rec in records:
+            f.write(json.dumps(rec) + "\n")
+    print(f"Saved total {len(records)} complexes to {args.out}")
+
+
+if __name__ == "__main__":
+    main()

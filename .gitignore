@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+data/pdb_cache/
+data/*.h5
+data/*.tsv
+checkpoints/*.pt
+results/*.png
+results/*.csv
