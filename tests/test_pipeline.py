@@ -71,6 +71,23 @@ class TestDataPipeline(unittest.TestCase):
         self.assertGreater(sum(first["epitope_labels"]), 0)
         self.assertGreater(sum(first["paratope_labels"]), 0)
 
+    def test_3d_surface_features(self):
+        # Pure-numpy test replicating buried core vs exposed surface residue geometry
+        import numpy as np
+        from scipy.spatial.distance import cdist
+        # Core at (0,0,0) surrounded by 6 neighbors at distance 5A; surface tip at (20,0,0)
+        coords = np.array([
+            [0.0, 0.0, 0.0],
+            [5.0, 0.0, 0.0], [-5.0, 0.0, 0.0],
+            [0.0, 5.0, 0.0], [0.0, -5.0, 0.0],
+            [0.0, 0.0, 5.0], [0.0, 0.0, -5.0],
+            [20.0, 0.0, 0.0],
+        ], dtype=np.float32)
+        dmat = cdist(coords, coords)
+        n8 = ((dmat <= 8.0).sum(axis=1) - 1)
+        # Core residue (idx 0) has 6 neighbors within 8A; exposed tip (idx 7) has 0
+        self.assertGreater(n8[0], n8[7])
+
 
 if __name__ == "__main__":
     unittest.main()

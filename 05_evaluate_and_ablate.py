@@ -37,10 +37,11 @@ def predict_split(model, jsonl_path: Path, h5_path: Path, device: torch.device):
 
     model.eval()
     all_y, all_p = [], []
-    for ag_emb, ab_emb, cdr, ep, _, ag_mask, ab_mask in loader:
+    for ag_emb, ab_emb, ag_geom, ag_ca, cdr, ep, _, ag_mask, ab_mask in loader:
         ag_emb, ab_emb = ag_emb.to(device), ab_emb.to(device)
+        ag_geom, ag_ca = ag_geom.to(device), ag_ca.to(device)
         cdr, ag_mask, ab_mask = cdr.to(device), ag_mask.to(device), ab_mask.to(device)
-        ep_logits, _ = model(ag_emb, ab_emb, cdr, ag_mask, ab_mask)
+        ep_logits, _ = model(ag_emb, ab_emb, cdr, ag_mask, ab_mask, ag_geom=ag_geom, ag_ca=ag_ca)
         all_p.append(torch.sigmoid(ep_logits)[ag_mask].cpu().numpy())
         all_y.append(ep[ag_mask.cpu()].numpy())
 
@@ -86,6 +87,7 @@ def main():
     parser.add_argument("--run_name", type=str, default="Full_Model")
     parser.add_argument("--append", action="store_true")
     parser.add_argument("--no_cross_attn", action="store_true")
+    parser.add_argument("--no_3d", action="store_true")
     parser.add_argument("--threshold", type=float, default=None, help="Fixed threshold; if omitted, tuned on val set")
     args = parser.parse_args()
 
@@ -97,6 +99,7 @@ def main():
         ag_dim=ag_dim,
         ab_dim=ab_dim,
         use_cross_attention=not args.no_cross_attn,
+        use_3d_features=not args.no_3d,
     ).to(device)
     model.load_state_dict(torch.load(args.ckpt, map_location=device))
 

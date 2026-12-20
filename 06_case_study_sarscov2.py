@@ -53,11 +53,13 @@ def main():
             grp = hf[rec["complex_id"]]
             ag_emb = torch.from_numpy(grp["ag_emb"][:].astype(np.float32)).unsqueeze(0).to(device)
             ab_emb = torch.from_numpy(grp["ab_emb"][:].astype(np.float32)).unsqueeze(0).to(device)
+            ag_geom = torch.from_numpy(grp["ag_geom"][:].astype(np.float32)).unsqueeze(0).to(device) if "ag_geom" in grp else torch.zeros(1, ag_emb.shape[1], 8, device=device)
+            ag_ca = torch.from_numpy(grp["ag_ca"][:].astype(np.float32)).unsqueeze(0).to(device) if "ag_ca" in grp else torch.zeros(1, ag_emb.shape[1], 3, device=device)
             cdr = torch.tensor(rec["cdr_mask"], dtype=torch.long).unsqueeze(0).to(device)
             ag_mask = torch.ones((1, ag_emb.shape[1]), dtype=torch.bool, device=device)
             ab_mask = torch.ones((1, ab_emb.shape[1]), dtype=torch.bool, device=device)
 
-            ep_logits, _ = model(ag_emb, ab_emb, cdr, ag_mask, ab_mask)
+            ep_logits, _ = model(ag_emb, ab_emb, cdr, ag_mask, ab_mask, ag_geom=ag_geom, ag_ca=ag_ca)
             probs = torch.sigmoid(ep_logits[0]).cpu().numpy()
             true_ep = np.array(rec["epitope_labels"])
 

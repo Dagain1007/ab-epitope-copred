@@ -37,10 +37,12 @@ class ComplexDataset(Dataset):
         grp = hf[rec["complex_id"]]
         ag_emb = torch.from_numpy(grp["ag_emb"][:].astype(np.float32))
         ab_emb = torch.from_numpy(grp["ab_emb"][:].astype(np.float32))
+        ag_geom = torch.from_numpy(grp["ag_geom"][:].astype(np.float32)) if "ag_geom" in grp else torch.zeros(ag_emb.shape[0], 8)
+        ag_ca = torch.from_numpy(grp["ag_ca"][:].astype(np.float32)) if "ag_ca" in grp else torch.zeros(ag_emb.shape[0], 3)
         cdr = torch.tensor(rec["cdr_mask"], dtype=torch.long)
         ep = torch.tensor(rec["epitope_labels"], dtype=torch.float32)
         pa = torch.tensor(rec["paratope_labels"], dtype=torch.float32)
-        return ag_emb, ab_emb, cdr, ep, pa
+        return ag_emb, ab_emb, ag_geom, ag_ca, cdr, ep, pa
 
 
 def collate_complexes(batch):
@@ -52,33 +54,38 @@ def collate_complexes(batch):
 
     ag_emb = torch.zeros(bs, max_ag, ag_dim)
     ab_emb = torch.zeros(bs, max_ab, ab_dim)
+    ag_geom = torch.zeros(bs, max_ag, batch[0][2].shape[1])
+    ag_ca = torch.zeros(bs, max_ag, 3)
     cdr = torch.zeros(bs, max_ab, dtype=torch.long)
     ep = torch.zeros(bs, max_ag)
     pa = torch.zeros(bs, max_ab)
     ag_mask = torch.zeros(bs, max_ag, dtype=torch.bool)
     ab_mask = torch.zeros(bs, max_ab, dtype=torch.bool)
 
-    for i, (a_e, b_e, c, e_l, p_l) in enumerate(batch):
+    for i, (a_e, b_e, a_g, a_c, c, e_l, p_l) in enumerate(batch):
         la, lb = a_e.shape[0], b_e.shape[0]
         ag_emb[i, :la] = a_e
         ab_emb[i, :lb] = b_e
+        ag_geom[i, :la] = a_g[:la]
+        ag_ca[i, :la] = a_c[:la]
         cdr[i, :lb] = c[:lb]
         ep[i, :la] = e_l[:la]
         pa[i, :lb] = p_l[:lb]
         ag_mask[i, :la] = True
         ab_mask[i, :lb] = True
 
-    return ag_emb, ab_emb, cdr, ep, pa, ag_mask, ab_mask
+    return ag_emb, ab_emb, ag_geom, ag_ca, cdr, ep, pa, ag_mask, ab_mask
 
 
 @torch.no_grad()
 def evaluate_loader(model, loader, device):
     model.eval()
     all_y, all_p = [], []
-    for ag_emb, ab_emb, cdr, ep, _, ag_mask, ab_mask in loader:
+    for ag_emb, ab_emb, ag_geom, ag_ca, cdr, ep, _, ag_mask, ab_mask in loader:
         ag_emb, ab_emb = ag_emb.to(device), ab_emb.to(device)
+        ag_geom, ag_ca = ag_geom.to(device), ag_ca.to(device)
         cdr, ag_mask, ab_mask = cdr.to(device), ag_mask.to(device), ab_mask.to(device)
-        ep_logits, _ = model(ag_emb, ab_emb, cdr, ag_mask, ab_mask)
+        ep_logits, _ = model(ag_emb, ab_emb, cdr, ag_mask, ab_mask, ag_geom=ag_geom, ag_ca=ag_ca)
         probs = torch.sigmoid(ep_logits)[ag_mask].cpu().numpy()
         y_true = ep[ag_mask.cpu()].numpy()
         all_p.append(probs)
@@ -99,6 +106,7 @@ def main():
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--lambda_paratope", type=float, default=0.5)
     parser.add_argument("--no_cross_attn", action="store_true")
+    parser.add_argument("--no_3d", action="store_true")
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -115,6 +123,7 @@ def main():
         ag_dim=ag_dim,
         ab_dim=ab_dim,
         use_cross_attention=not args.no_cross_attn,
+        use_3d_features=not args.no_3d,
     ).to(device)
     criterion = FocalLoss()
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-2)
@@ -125,14 +134,15 @@ def main():
     for epoch in range(1, args.epochs + 1):
         model.train()
         total_loss = 0.0
-        for ag_emb, ab_emb, cdr, ep, pa, ag_mask, ab_mask in train_loader:
+        for ag_emb, ab_emb, ag_geom, ag_ca, cdr, ep, pa, ag_mask, ab_mask in train_loader:
             ag_emb, ab_emb = ag_emb.to(device), ab_emb.to(device)
+            ag_geom, ag_ca = ag_geom.to(device), ag_ca.to(device)
             cdr, ep, pa = cdr.to(device), ep.to(device), pa.to(device)
             ag_mask, ab_mask = ag_mask.to(device), ab_mask.to(device)
 
             optimizer.zero_grad()
             with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
-                ep_logits, pa_logits = model(ag_emb, ab_emb, cdr, ag_mask, ab_mask)
+                ep_logits, pa_logits = model(ag_emb, ab_emb, cdr, ag_mask, ab_mask, ag_geom=ag_geom, ag_ca=ag_ca)
                 loss_ep = criterion(ep_logits, ep, ag_mask)
                 loss_pa = criterion(pa_logits, pa, ab_mask)
                 loss = loss_ep + args.lambda_paratope * loss_pa
