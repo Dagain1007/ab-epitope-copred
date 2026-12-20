@@ -80,14 +80,36 @@ def load_plm(model_name: str, device: torch.device):
 
 
 @torch.no_grad()
-def embed_sequence(seq: str, tokenizer, model, device: torch.device, max_len: int = 1022) -> np.ndarray:
+def embed_sequence(
+    seq: str,
+    tokenizer,
+    model,
+    device: torch.device,
+    max_len: int = 1022,
+    space_separate: bool = False,
+) -> np.ndarray:
     """Extract per-residue embeddings (L, D) without special BOS/EOS tokens."""
-    seq_trunc = seq[:max_len]
-    inputs = tokenizer(seq_trunc, return_tensors="pt", add_special_tokens=True).to(device)
+    max_pos = getattr(model.config, "max_position_embeddings", 1024)
+    pad_id = getattr(model.config, "pad_token_id", 1) or 0
+    model_type = getattr(model.config, "model_type", "")
+    # RoBERTa offsets position IDs by (pad_token_id + 1), which shrinks usable sequence length
+    pos_offset = (pad_id + 1) if model_type == "roberta" else 2
+    effective_max_len = min(max_len, max(1, max_pos - pos_offset - 2))
+
+    seq_trunc = seq[:effective_max_len]
+    if space_separate:
+        vocab = tokenizer.get_vocab()
+        vocab_size = getattr(model.config, "vocab_size", len(vocab))
+        clean_aas = [aa if (aa in vocab and vocab[aa] < vocab_size) else "A" for aa in seq_trunc]
+        seq_input = " ".join(clean_aas)
+    else:
+        seq_input = seq_trunc
+
+    inputs = tokenizer(seq_input, return_tensors="pt", add_special_tokens=True).to(device)
     outputs = model(**inputs).last_hidden_state[0]
     emb = outputs[1 : 1 + len(seq_trunc)].detach().cpu().numpy().astype(np.float16)
-    if len(seq) > max_len:
-        pad = np.zeros((len(seq) - max_len, emb.shape[1]), dtype=np.float16)
+    if len(seq) > len(seq_trunc):
+        pad = np.zeros((len(seq) - len(seq_trunc), emb.shape[1]), dtype=np.float16)
         emb = np.vstack([emb, pad])
     return emb
 
@@ -108,8 +130,9 @@ def main():
         with open(jsonl_file, "r", encoding="utf-8") as f:
             records.extend(json.loads(line) for line in f if line.strip())
 
+    is_ablang = args.ab_model.lower() == "ablang"
     ag_tok, ag_mod = load_plm(args.ag_model, device)
-    if args.ab_model.lower() == "ablang":
+    if is_ablang:
         ab_h_tok, ab_h_mod = load_plm("qilowoq/AbLang_heavy", device)
         ab_l_tok, ab_l_mod = load_plm("qilowoq/AbLang_light", device)
     elif args.ab_model == args.ag_model:
@@ -131,8 +154,8 @@ def main():
                 ag_cache[ag_seq] = embed_sequence(ag_seq, ag_tok, ag_mod, device)
             ag_emb = ag_cache[ag_seq]
 
-            h_emb = embed_sequence(rec["h_seq"], ab_h_tok, ab_h_mod, device)
-            l_emb = embed_sequence(rec["l_seq"], ab_l_tok, ab_l_mod, device)
+            h_emb = embed_sequence(rec["h_seq"], ab_h_tok, ab_h_mod, device, space_separate=is_ablang)
+            l_emb = embed_sequence(rec["l_seq"], ab_l_tok, ab_l_mod, device, space_separate=is_ablang)
             ab_emb = np.vstack([h_emb, l_emb])
 
             ag_ca = np.asarray(rec["ag_ca"], dtype=np.float32)

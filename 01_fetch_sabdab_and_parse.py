@@ -220,7 +220,9 @@ def build_complex_record(
 def fetch_sabdab_summary(out_path: Path) -> pd.DataFrame:
     """Download or load cached SAbDab summary (CSV from SAbDab2 API or local TSV)."""
     if out_path.exists():
-        sep = "\t" if out_path.suffix.lower() == ".tsv" else ","
+        with open(out_path, "r", encoding="utf-8", errors="ignore") as f:
+            first_line = f.readline()
+        sep = "\t" if "\t" in first_line else ","
         return pd.read_csv(out_path, sep=sep, low_memory=False)
     print(f"Downloading SAbDab summary from {SABDAB_SUMMARY_URL} ...")
     req = urllib.request.Request(SABDAB_SUMMARY_URL, headers={"User-Agent": "Mozilla/5.0"})
