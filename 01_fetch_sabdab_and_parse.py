@@ -296,7 +296,10 @@ def main():
     records: List[dict] = []
 
     # 1. Local SARS-CoV-2 nAbs complexes (for benchmarking & Case Study)
-    local_recs = parse_local_sarscov2_benchmark(args.local_bench, cutoff=args.cutoff)
+    local_bench = args.local_bench
+    if not local_bench.exists():
+        local_bench = Path(__file__).resolve().parent / "bcell_conformational_benchmark"
+    local_recs = parse_local_sarscov2_benchmark(local_bench, cutoff=args.cutoff)
     print(f"Parsed {len(local_recs)} complexes from local SARS-CoV-2 benchmark.")
     records.extend(local_recs)
 

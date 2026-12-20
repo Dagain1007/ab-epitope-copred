@@ -105,9 +105,14 @@ def main():
     parser.add_argument("--batch_size", type=int, default=4)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--lambda_paratope", type=float, default=0.5)
+    parser.add_argument("--patience", type=int, default=7)
+    parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--no_cross_attn", action="store_true")
     parser.add_argument("--no_3d", action="store_true")
     args = parser.parse_args()
+
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     train_ds = ComplexDataset(args.splits_dir / "train.jsonl", args.h5_path)
@@ -131,6 +136,7 @@ def main():
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     best_auprc = -1.0
+    no_improve = 0
     for epoch in range(1, args.epochs + 1):
         model.train()
         total_loss = 0.0
@@ -156,8 +162,14 @@ def main():
         print(f"Epoch {epoch:02d} | Loss: {total_loss/max(1,len(train_loader)):.4f} | Val AUROC: {val_auroc:.4f} | Val AUPRC: {val_auprc:.4f}")
         if val_auprc > best_auprc:
             best_auprc = val_auprc
+            no_improve = 0
             torch.save(model.state_dict(), args.out_dir / args.ckpt_name)
             print(f"  -> Saved best checkpoint ({args.ckpt_name}, Val AUPRC={best_auprc:.4f})")
+        else:
+            no_improve += 1
+            if args.patience > 0 and no_improve >= args.patience:
+                print(f"Early stopping at epoch {epoch} (no improvement for {args.patience} epochs).")
+                break
 
 
 if __name__ == "__main__":
