@@ -325,7 +325,8 @@ def main():
         for _, row in df.iterrows():
             if count >= args.max_sabdab:
                 break
-            pdb_id = str(row[col_pdb]).strip().lower()
+            pdb_raw = str(row[col_pdb]).strip().lower()
+            pdb_id = pdb_raw[-4:] if pdb_raw.startswith("pdb_") and len(pdb_raw) >= 8 else pdb_raw
             pdb_file = pdb_cache / f"{pdb_id}.pdb"
             if not pdb_file.exists():
                 try:
@@ -346,7 +347,7 @@ def main():
                 ag_chains=ag_chains,
                 h_chain=h_ch,
                 l_chain=l_ch,
-                date=str(row.get(col_date, "")) if col_date else "",
+                date=str(row.get(col_date, "")).replace("/", "-") if col_date else "",
                 resolution=float(row["res_num"]) if pd.notna(row["res_num"]) else None,
                 cutoff=args.cutoff,
             )
