@@ -93,6 +93,7 @@ def main():
     parser.add_argument("--splits_dir", type=Path, default=Path("research_ab_epitope/data/splits"))
     parser.add_argument("--h5_path", type=Path, default=Path("research_ab_epitope/data/embeddings.h5"))
     parser.add_argument("--out_dir", type=Path, default=Path("research_ab_epitope/checkpoints"))
+    parser.add_argument("--ckpt_name", type=str, default="best_model.pt")
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--batch_size", type=int, default=4)
     parser.add_argument("--lr", type=float, default=3e-4)
@@ -145,8 +146,8 @@ def main():
         print(f"Epoch {epoch:02d} | Loss: {total_loss/max(1,len(train_loader)):.4f} | Val AUROC: {val_auroc:.4f} | Val AUPRC: {val_auprc:.4f}")
         if val_auprc > best_auprc:
             best_auprc = val_auprc
-            torch.save(model.state_dict(), args.out_dir / "best_model.pt")
-            print(f"  -> Saved best checkpoint (Val AUPRC={best_auprc:.4f})")
+            torch.save(model.state_dict(), args.out_dir / args.ckpt_name)
+            print(f"  -> Saved best checkpoint ({args.ckpt_name}, Val AUPRC={best_auprc:.4f})")
 
 
 if __name__ == "__main__":

@@ -1,10 +1,10 @@
 """
 Phase 4a: Evaluate trained AntibodyAntigenCoPredictor across all 4 test splits
-and compute AUROC, AUPRC, MCC, F1, Precision, Recall, and Specificity.
+with automatic validation-set threshold tuning for MCC/F1 and ablation logging.
 """
 
 import argparse
-import json
+from importlib import import_module
 from pathlib import Path
 
 import numpy as np
@@ -22,7 +22,6 @@ from sklearn.metrics import (
 from torch.utils.data import DataLoader
 
 from model import AntibodyAntigenCoPredictor
-from importlib import import_module
 
 train_mod = import_module("04_train")
 ComplexDataset = train_mod.ComplexDataset
@@ -30,10 +29,10 @@ collate_complexes = train_mod.collate_complexes
 
 
 @torch.no_grad()
-def evaluate_split(model, jsonl_path: Path, h5_path: Path, device: torch.device, threshold: float = 0.5):
+def predict_split(model, jsonl_path: Path, h5_path: Path, device: torch.device):
     ds = ComplexDataset(jsonl_path, h5_path)
     if len(ds) == 0:
-        return None
+        return None, None, 0
     loader = DataLoader(ds, batch_size=4, shuffle=False, collate_fn=collate_complexes)
 
     model.eval()
@@ -45,15 +44,29 @@ def evaluate_split(model, jsonl_path: Path, h5_path: Path, device: torch.device,
         all_p.append(torch.sigmoid(ep_logits)[ag_mask].cpu().numpy())
         all_y.append(ep[ag_mask.cpu()].numpy())
 
-    y_true = np.concatenate(all_y).astype(int)
-    y_prob = np.concatenate(all_p)
+    return np.concatenate(all_y).astype(int), np.concatenate(all_p), len(ds)
+
+
+def find_best_threshold(y_true: np.ndarray, y_prob: np.ndarray) -> float:
+    """Select probability threshold maximizing MCC on the validation set."""
+    best_th, best_mcc = 0.5, -1.0
+    for th in np.arange(0.10, 0.91, 0.02):
+        y_pred = (y_prob >= th).astype(int)
+        mcc = matthews_corrcoef(y_true, y_pred)
+        if mcc > best_mcc:
+            best_mcc = mcc
+            best_th = float(th)
+    return best_th
+
+
+def compute_metrics(y_true: np.ndarray, y_prob: np.ndarray, n_complexes: int, threshold: float):
     y_pred = (y_prob >= threshold).astype(int)
     tn, fp, fn, tp = confusion_matrix(y_true, y_pred, labels=[0, 1]).ravel()
-
     return {
-        "n_complexes": len(ds),
+        "n_complexes": n_complexes,
         "n_residues": len(y_true),
         "pos_rate": float(y_true.mean()),
+        "threshold": float(threshold),
         "AUROC": float(roc_auc_score(y_true, y_prob)),
         "AUPRC": float(average_precision_score(y_true, y_prob)),
         "MCC": float(matthews_corrcoef(y_true, y_pred)),
@@ -70,8 +83,10 @@ def main():
     parser.add_argument("--h5_path", type=Path, default=Path("research_ab_epitope/data/embeddings.h5"))
     parser.add_argument("--ckpt", type=Path, default=Path("research_ab_epitope/checkpoints/best_model.pt"))
     parser.add_argument("--out_csv", type=Path, default=Path("research_ab_epitope/results/metrics_summary.csv"))
+    parser.add_argument("--run_name", type=str, default="Full_Model")
+    parser.add_argument("--append", action="store_true")
     parser.add_argument("--no_cross_attn", action="store_true")
-    parser.add_argument("--threshold", type=float, default=0.5)
+    parser.add_argument("--threshold", type=float, default=None, help="Fixed threshold; if omitted, tuned on val set")
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -85,6 +100,11 @@ def main():
     ).to(device)
     model.load_state_dict(torch.load(args.ckpt, map_location=device))
 
+    # Tune threshold on validation set if not explicitly provided
+    val_y, val_p, _ = predict_split(model, args.splits_dir / "val.jsonl", args.h5_path, device)
+    best_th = args.threshold if args.threshold is not None else find_best_threshold(val_y, val_p)
+    print(f"[{args.run_name}] Using threshold = {best_th:.2f}")
+
     split_names = [
         "val",
         "test_unseen_antigen",
@@ -97,14 +117,21 @@ def main():
         path = args.splits_dir / f"{name}.jsonl"
         if not path.exists():
             continue
-        res = evaluate_split(model, path, args.h5_path, device, threshold=args.threshold)
-        if res is not None:
-            res["split"] = name
-            rows.append(res)
-            print(f"[{name}] AUROC={res['AUROC']:.4f} | AUPRC={res['AUPRC']:.4f} | MCC={res['MCC']:.4f} | F1={res['F1']:.4f}")
+        y_true, y_prob, n_c = predict_split(model, path, args.h5_path, device)
+        if y_true is None or len(np.unique(y_true)) < 2:
+            continue
+        res = compute_metrics(y_true, y_prob, n_c, threshold=best_th)
+        res["run_name"] = args.run_name
+        res["split"] = name
+        rows.append(res)
+        print(f"  [{name}] AUROC={res['AUROC']:.4f} | AUPRC={res['AUPRC']:.4f} | MCC={res['MCC']:.4f} | F1={res['F1']:.4f}")
 
     args.out_csv.parent.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame(rows).to_csv(args.out_csv, index=False)
+    new_df = pd.DataFrame(rows)
+    if args.append and args.out_csv.exists():
+        old_df = pd.read_csv(args.out_csv)
+        new_df = pd.concat([old_df, new_df], ignore_index=True)
+    new_df.to_csv(args.out_csv, index=False)
     print(f"Saved evaluation summary to {args.out_csv}")
 
 
