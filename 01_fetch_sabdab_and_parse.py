@@ -19,8 +19,8 @@ import pandas as pd
 import urllib.request
 from scipy.spatial.distance import cdist
 
-SABDAB_SUMMARY_URL = "https://opig.stats.ox.ac.uk/webapps/sabdab-sabdab/sabdab/summary/all/"
-SABDAB_PDB_URL = "https://opig.stats.ox.ac.uk/webapps/sabdab-sabdab/sabdab/pdb/{pdb_id}/"
+SABDAB_SUMMARY_URL = "https://sabdab.opig.stats.ox.ac.uk/api/download/all-summary"
+SABDAB_PDB_URL = "https://files.rcsb.org/download/{pdb_id}.pdb"
 
 AA3_TO_1 = {
     "ALA": "A", "ARG": "R", "ASN": "N", "ASP": "D", "CYS": "C",
@@ -217,16 +217,20 @@ def build_complex_record(
     }
 
 
-def fetch_sabdab_summary(out_tsv: Path) -> pd.DataFrame:
-    """Download or load cached SAbDab summary TSV."""
-    if out_tsv.exists():
-        return pd.read_csv(out_tsv, sep="\t")
+def fetch_sabdab_summary(out_path: Path) -> pd.DataFrame:
+    """Download or load cached SAbDab summary (CSV from SAbDab2 API or local TSV)."""
+    if out_path.exists():
+        sep = "\t" if out_path.suffix.lower() == ".tsv" else ","
+        return pd.read_csv(out_path, sep=sep, low_memory=False)
     print(f"Downloading SAbDab summary from {SABDAB_SUMMARY_URL} ...")
-    with urllib.request.urlopen(SABDAB_SUMMARY_URL, timeout=120) as resp:
+    req = urllib.request.Request(SABDAB_SUMMARY_URL, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=120) as resp:
         text = resp.read().decode("utf-8", errors="ignore")
-    out_tsv.parent.mkdir(parents=True, exist_ok=True)
-    out_tsv.write_text(text, encoding="utf-8")
-    return pd.read_csv(io.StringIO(text), sep="\t")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(text, encoding="utf-8")
+    first_line = text.splitlines()[0] if text else ""
+    sep = "\t" if "\t" in first_line else ","
+    return pd.read_csv(io.StringIO(text), sep=sep, low_memory=False)
 
 
 def parse_local_sarscov2_benchmark(bench_dir: Path, cutoff: float = 4.5) -> List[dict]:
@@ -300,7 +304,8 @@ def main():
             pdb_file = pdb_cache / f"{pdb_id}.pdb"
             if not pdb_file.exists():
                 try:
-                    with urllib.request.urlopen(SABDAB_PDB_URL.format(pdb_id=pdb_id), timeout=30) as r:
+                    req = urllib.request.Request(SABDAB_PDB_URL.format(pdb_id=pdb_id.upper()), headers={"User-Agent": "Mozilla/5.0"})
+                    with urllib.request.urlopen(req, timeout=30) as r:
                         if r.status != 200:
                             continue
                         pdb_file.write_text(r.read().decode("utf-8", errors="ignore"), encoding="utf-8")
