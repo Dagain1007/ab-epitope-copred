@@ -1,17 +1,12 @@
 """
-Phase 3a: Tri-Task 3D-Aware Antibody-Antigen Co-Prediction Model.
+Phase 3a: Tri-Task 3D-Aware Antibody-Antigen Co-Prediction Model with
+Hard-Negative-Mined Pairwise Contact Loss & Antibody-Conditioned FiLM Modulation.
+
 Predicts:
   1. Per-residue Epitope probabilities on Antigen
   2. Per-residue Paratope probabilities on Antibody Fv (VH + VL)
   3. Pairwise Residue-Residue Contact Map (L_ag x L_ab) with contact-guided
-     evidence pooling into the Epitope & Paratope heads to enforce true
-     antibody-specific complementarity.
-
-Also supports controlled ablations:
-  - antigen_only=True       (Antibody-Agnostic Deep Baseline)
-  - use_contact_map=False   (Bi-Task without Pairwise Contact Map supervision/pooling)
-  - use_cross_attention=False (Pooled antibody fusion)
-  - use_3d_features=False   (1D sequence-only)
+     evidence pooling into Epitope & Paratope heads.
 """
 
 import math
@@ -23,7 +18,7 @@ import torch.nn.functional as F
 
 
 class FocalLoss(nn.Module):
-    """Binary Focal Loss with mask support for 1D or 2D padded tensors."""
+    """Binary Focal Loss with mask support for 1D padded tensors."""
 
     def __init__(self, alpha: float = 0.75, gamma: float = 2.0):
         super().__init__()
@@ -38,6 +33,47 @@ class FocalLoss(nn.Module):
         loss = alpha_t * ((1.0 - pt) ** self.gamma) * bce
         valid = mask.float()
         return (loss * valid).sum() / valid.sum().clamp(min=1.0)
+
+
+class HardNegativeContactLoss(nn.Module):
+    """
+    Balanced 2D Pairwise Contact Map Loss using per-complex Top-K Hard-Negative Mining.
+    Prevents ~60,000 non-contact background pairs from drowning out ~35 true contact pairs.
+    """
+
+    def __init__(self, neg_ratio: int = 10, min_neg: int = 128):
+        super().__init__()
+        self.neg_ratio = neg_ratio
+        self.min_neg = min_neg
+
+    def forward(self, logits: torch.Tensor, targets: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        total_loss = logits.new_tensor(0.0, dtype=torch.float32)
+        logits_f = logits.float()
+        targets_f = targets.float()
+        valid_batches = 0
+        for b in range(logits_f.shape[0]):
+            m = mask[b]
+            if not m.any():
+                continue
+            l_b = logits_f[b][m]
+            t_b = targets_f[b][m]
+            pos_mask = t_b > 0.5
+            neg_mask = ~pos_mask
+            n_pos = int(pos_mask.sum().item())
+            if n_pos == 0 or not neg_mask.any():
+                continue
+
+            pos_loss = F.binary_cross_entropy_with_logits(l_b[pos_mask], t_b[pos_mask], reduction="mean")
+            neg_logits = l_b[neg_mask]
+            k_hard = min(neg_logits.numel(), max(self.min_neg, n_pos * self.neg_ratio))
+            hard_neg_logits = torch.topk(neg_logits, k=k_hard, largest=True).values
+            neg_loss = F.binary_cross_entropy_with_logits(
+                hard_neg_logits, torch.zeros_like(hard_neg_logits), reduction="mean"
+            )
+            total_loss = total_loss + 0.5 * (pos_loss + neg_loss)
+            valid_batches += 1
+
+        return total_loss / max(1, valid_batches)
 
 
 class Spatial3DLocalBlock(nn.Module):
@@ -120,8 +156,8 @@ class BidirectionalCrossAttentionBlock(nn.Module):
 
 class AntibodyAntigenCoPredictor(nn.Module):
     """
-    Tri-Task 3D-Aware Dual-Encoder + Bidirectional Cross-Attention +
-    Pairwise Contact-Map Evidence model.
+    Tri-Task 3D-Aware Dual-Encoder + CDR-FiLM Conditioning + Bidirectional Cross-Attention
+    + Pairwise Contact-Map Evidence model.
     """
 
     def __init__(
@@ -164,6 +200,14 @@ class AntibodyAntigenCoPredictor(nn.Module):
             # 4 region types: 0=Framework, 1=CDR1, 2=CDR2, 3=CDR3
             self.cdr_emb = nn.Embedding(4, d_model)
 
+            # CDR-focused FiLM modulation (gives strong antibody conditioning before cross-attention)
+            self.ab_film = nn.Sequential(
+                nn.Linear(d_model, d_model),
+                nn.GELU(),
+                nn.Linear(d_model, d_model * 2),
+            )
+            self.film_norm = nn.LayerNorm(d_model)
+
             if self.use_cross_attention:
                 self.blocks = nn.ModuleList([
                     BidirectionalCrossAttentionBlock(d_model, n_heads=n_heads, dropout=dropout)
@@ -185,7 +229,7 @@ class AntibodyAntigenCoPredictor(nn.Module):
                     nn.GELU(),
                     nn.Linear(d_pair, d_pair),
                 )
-                self.pair_bias = nn.Parameter(torch.tensor(-3.0))
+                self.pair_bias = nn.Parameter(torch.tensor(-2.5))
                 self.ep_pair_fuse = nn.Sequential(
                     nn.Linear(d_model * 2 + 2, d_model),
                     nn.LayerNorm(d_model),
@@ -238,15 +282,23 @@ class AntibodyAntigenCoPredictor(nn.Module):
 
         ab_h = self.ab_proj(ab_emb) + self.cdr_emb(cdr_mask.clamp(0, 3))
 
+        # CDR-weighted antibody summary for FiLM modulation of antigen features
+        cdr_weight = ((cdr_mask > 0) & ab_valid_mask).float()
+        fallback_w = ab_valid_mask.float()
+        use_cdr = (cdr_weight.sum(dim=1, keepdim=True) > 0).float()
+        w = use_cdr * cdr_weight + (1.0 - use_cdr) * fallback_w
+        w = (w / w.sum(dim=1, keepdim=True).clamp(min=1.0)).unsqueeze(-1).to(ab_h.dtype)
+        ab_cdr_pool = (ab_h * w).sum(dim=1, keepdim=True)  # (B, 1, D)
+        gamma, beta = self.ab_film(ab_cdr_pool).chunk(2, dim=-1)
+        ag_h = self.film_norm(ag_h * (1.0 + 0.5 * torch.tanh(gamma)) + 0.5 * beta)
+
         if self.use_cross_attention:
             ag_pad_mask = ~ag_valid_mask
             ab_pad_mask = ~ab_valid_mask
             for blk in self.blocks:
                 ag_h, ab_h = blk(ag_h, ab_h, ag_pad_mask, ab_pad_mask)
         else:
-            ab_valid_f = ab_valid_mask.unsqueeze(-1).float()
-            ab_pool = (ab_h * ab_valid_f).sum(dim=1, keepdim=True) / ab_valid_f.sum(dim=1, keepdim=True).clamp(min=1.0)
-            ag_h = F.gelu(self.ag_fuse(torch.cat([ag_h, ab_pool.expand_as(ag_h)], dim=-1)))
+            ag_h = F.gelu(self.ag_fuse(torch.cat([ag_h, ab_cdr_pool.expand_as(ag_h)], dim=-1)))
 
         contact_logits: Optional[torch.Tensor] = None
         if self.use_contact_map:
@@ -254,7 +306,6 @@ class AntibodyAntigenCoPredictor(nn.Module):
             ab_p = self.ab_pair_proj(ab_h)
             contact_logits = torch.bmm(ag_p, ab_p.transpose(1, 2)) / math.sqrt(self.d_pair) + self.pair_bias
 
-            # Mask padded partner positions before contact-guided evidence pooling
             c_for_ag = contact_logits.float().masked_fill(~ab_valid_mask.unsqueeze(1), -1e4)
             ag_max_c = c_for_ag.max(dim=-1, keepdim=True).values.clamp(min=-10.0, max=10.0)
             k_ab = min(5, ab_h.shape[1])

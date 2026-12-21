@@ -68,20 +68,32 @@ def predict_complexes(model, jsonl_path: Path, h5_path: Path, device: torch.devi
 
     model.eval()
     results = []
-    for ag_emb, ab_emb, ag_geom, ag_ca, ag_rsa, cdr, ep, pa, _, ag_mask, ab_mask, cids in loader:
+    for batch in loader:
+        ag_emb, ab_emb, ag_geom, ag_ca, ag_rsa, cdr, ep, pa, cmap, ag_mask, ab_mask, cids = batch[:12]
         ag_emb, ab_emb = ag_emb.to(device), ab_emb.to(device)
         ag_geom, ag_ca = ag_geom.to(device), ag_ca.to(device)
         cdr, ag_mask, ab_mask = cdr.to(device), ag_mask.to(device), ab_mask.to(device)
-        ep_logits, pa_logits, _ = model(ag_emb, ab_emb, cdr, ag_mask, ab_mask, ag_geom=ag_geom, ag_ca=ag_ca)
+        ep_logits, pa_logits, c_logits = model(ag_emb, ab_emb, cdr, ag_mask, ab_mask, ag_geom=ag_geom, ag_ca=ag_ca)
         ep_p = torch.sigmoid(ep_logits).cpu().numpy()
         pa_p = torch.sigmoid(pa_logits).cpu().numpy()
+        c_p = torch.sigmoid(c_logits).cpu().numpy() if c_logits is not None else None
         ag_m = ag_mask.cpu().numpy()
         ab_m = ab_mask.cpu().numpy()
         ep_y = ep.numpy()
         pa_y = pa.numpy()
+        cmap_y = cmap.numpy()
         rsa_np = ag_rsa.numpy()
 
         for b, cid in enumerate(cids):
+            cm_auc, cm_prc = np.nan, np.nan
+            if c_p is not None:
+                la = int(ag_m[b].sum())
+                lb = int(ab_m[b].sum())
+                yt_c = cmap_y[b, :la, :lb].ravel().astype(int)
+                yp_c = c_p[b, :la, :lb].ravel()
+                if len(np.unique(yt_c)) >= 2:
+                    cm_auc = float(roc_auc_score(yt_c, yp_c))
+                    cm_prc = float(average_precision_score(yt_c, yp_c))
             results.append({
                 "complex_id": cid,
                 "ep_y": ep_y[b, ag_m[b]].astype(int),
@@ -89,6 +101,8 @@ def predict_complexes(model, jsonl_path: Path, h5_path: Path, device: torch.devi
                 "ag_rsa": rsa_np[b, ag_m[b]],
                 "pa_y": pa_y[b, ab_m[b]].astype(int),
                 "pa_p": pa_p[b, ab_m[b]],
+                "cmap_auroc": cm_auc,
+                "cmap_auprc": cm_prc,
             })
     return results
 
@@ -205,6 +219,9 @@ def summarize_split(
         "Pa_AUPRC": _agg(pa_rows, "AUPRC")[0],
         "Pa_MCC": _agg(pa_rows, "MCC")[0],
         "Pa_F1": _agg(pa_rows, "F1")[0],
+        # Per-Complex Macro Pairwise Contact Map metrics
+        "CMap_AUROC": float(np.nanmean([it.get("cmap_auroc", np.nan) for it in preds])) if any(np.isfinite(it.get("cmap_auroc", np.nan)) for it in preds) else np.nan,
+        "CMap_AUPRC": float(np.nanmean([it.get("cmap_auprc", np.nan) for it in preds])) if any(np.isfinite(it.get("cmap_auprc", np.nan)) for it in preds) else np.nan,
         # Secondary: Micro-pooled Epitope metrics
         "Micro_AUROC": float(roc_auc_score(cat_y, cat_p)) if len(np.unique(cat_y)) >= 2 else np.nan,
         "Micro_AUPRC": float(average_precision_score(cat_y, cat_p)) if len(np.unique(cat_y)) >= 2 else np.nan,
@@ -239,7 +256,7 @@ def run_antibody_swap_test(
     cognate_auprc, decoy_auprc = [], []
 
     for i in range(len(ds)):
-        ag_emb, ab_emb, ag_geom, ag_ca, _, cdr, ep, _, _, _ = ds[i]
+        ag_emb, ab_emb, ag_geom, ag_ca, _, cdr, ep = ds[i][:7]
         y_true = ep.numpy().astype(int)
         if len(np.unique(y_true)) < 2:
             continue
@@ -267,7 +284,8 @@ def run_antibody_swap_test(
         # Decoy predictions
         d_aucs, d_prcs = [], []
         for j in chosen:
-            _, d_ab_emb, _, _, _, d_cdr, _, _, _, _ = ds[int(j)]
+            d_item = ds[int(j)]
+            d_ab_emb, d_cdr = d_item[1], d_item[5]
             d_ab_e = d_ab_emb.unsqueeze(0).to(device)
             d_cd_t = d_cdr.unsqueeze(0).to(device)
             d_ab_m = torch.ones((1, d_ab_emb.shape[0]), dtype=torch.bool, device=device)
@@ -383,7 +401,7 @@ def main():
         print(
             f"  [{name:22s}] Ep-AUROC={summary['AUROC']:.4f} | Ep-AUPRC={summary['AUPRC']:.4f} | "
             f"MCC={summary['MCC']:.4f} | Surf-AUPRC={summary['Surf_AUPRC']:.4f} | "
-            f"Pa-AUROC={summary['Pa_AUROC']:.4f} | Pa-AUPRC={summary['Pa_AUPRC']:.4f}"
+            f"Pa-AUROC={summary['Pa_AUROC']:.4f} | CMap-AUROC={summary['CMap_AUROC']:.4f}"
         )
 
     args.out_csv.parent.mkdir(parents=True, exist_ok=True)

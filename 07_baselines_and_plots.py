@@ -82,7 +82,7 @@ def run_classical_baselines(splits_dir: Path, h5_path: Path, out_csv: Path, per_
                 n_estimators=200, max_depth=14, min_samples_leaf=5, class_weight="balanced", n_jobs=-1, random_state=seed
             ),
             "MLP_3D": MLPClassifier(
-                hidden_layer_sizes=(128, 64), max_iter=35, early_stopping=True, random_state=seed
+                hidden_layer_sizes=(128, 64), max_iter=150, early_stopping=True, random_state=seed
             ),
         }
 
@@ -169,7 +169,7 @@ def aggregate_and_test(results_dir: Path, reference_model: str = "Full_Model"):
     df = pd.read_csv(metrics_csv)
     df["model"] = df["run_name"].map(_base_model_name)
 
-    key_cols = ["AUROC", "AUPRC", "MCC", "F1", "Surf_AUROC", "Surf_AUPRC", "Top10_Prec", "Pa_AUROC", "Pa_AUPRC"]
+    key_cols = ["AUROC", "AUPRC", "MCC", "F1", "Surf_AUROC", "Surf_AUPRC", "Top10_Prec", "Pa_AUROC", "Pa_AUPRC", "CMap_AUROC", "CMap_AUPRC"]
     agg_rows = []
     for (model, split), g in df.groupby(["model", "split"], sort=False):
         row = {"model": model, "split": split, "n_seeds": len(g), "n_complexes": int(g["n_complexes"].iloc[0])}

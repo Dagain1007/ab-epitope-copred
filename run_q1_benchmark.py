@@ -79,14 +79,16 @@ def main():
                 p.unlink()
 
         # Model suite: (name, h5_path, extra_train_flags, run_swap_test)
+        # Uses ESM2-650M (Ag) + ESM2-35M (Ab Fv) as primary backbone based on audit,
+        # plus AbLang-Fv comparison and controlled ablations (Contrastive, ContactMap, CrossAttn, 3D, Antigen-Only).
         configs = [
-            ("Full_Model", "research_ab_epitope/data/embeddings.h5", [], True),
-            ("Antigen_Only", "research_ab_epitope/data/embeddings.h5", ["--antigen_only"], False),
-            ("No_ContactMap", "research_ab_epitope/data/embeddings.h5", ["--no_contact_map"], True),
-            ("No_CrossAttn", "research_ab_epitope/data/embeddings.h5", ["--no_cross_attn"], True),
-            ("No_3D", "research_ab_epitope/data/embeddings.h5", ["--no_3d"], False),
-            ("Single_Task", "research_ab_epitope/data/embeddings.h5", ["--lambda_paratope", "0.0", "--lambda_contact", "0.0"], False),
-            ("ESM2_Antibody", "research_ab_epitope/data/embeddings_esm_ab.h5", [], True),
+            ("Full_Model", "research_ab_epitope/data/embeddings_esm_ab.h5", [], True),
+            ("AbLang_Backbone", "research_ab_epitope/data/embeddings.h5", [], True),
+            ("No_Contrastive", "research_ab_epitope/data/embeddings_esm_ab.h5", ["--lambda_contrast", "0.0"], True),
+            ("No_ContactMap", "research_ab_epitope/data/embeddings_esm_ab.h5", ["--no_contact_map"], True),
+            ("No_CrossAttn", "research_ab_epitope/data/embeddings_esm_ab.h5", ["--no_cross_attn"], True),
+            ("No_3D", "research_ab_epitope/data/embeddings_esm_ab.h5", ["--no_3d"], False),
+            ("Antigen_Only", "research_ab_epitope/data/embeddings_esm_ab.h5", ["--antigen_only"], False),
         ]
 
         first_eval = True
@@ -125,9 +127,10 @@ def main():
         # Classical 3D Surface ML baselines + Multi-seed tables + Wilcoxon tests + 300 DPI figures
         run([py, "-u", "07_baselines_and_plots.py", "--seed", str(args.seeds[0]), "--ref_model", "Full_Model"])
 
-        # Strict OOD SARS-CoV-2 case study (using seed 42 Full_Model)
+        # Strict OOD SARS-CoV-2 case study (using seed 42 Full_Model with ESM2-Ab backbone)
         run([
             py, "-u", "06_case_study_sarscov2.py",
+            "--h5_path", "research_ab_epitope/data/embeddings_esm_ab.h5",
             "--ckpt", f"research_ab_epitope/checkpoints/best_full_model_s{args.seeds[0]}.pt",
         ])
 
