@@ -418,7 +418,7 @@ def main():
 
     if args.run_swap_test and not ag_only:
         swap_rows = []
-        for sname in ("test_unseen_antibody", "test_both_unseen", "test_sarscov2_holdout"):
+        for sname in ("test_unseen_antigen", "test_unseen_antibody", "test_both_unseen", "test_sarscov2_holdout"):
             spath = args.splits_dir / f"{sname}.jsonl"
             if not spath.exists():
                 continue

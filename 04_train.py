@@ -243,7 +243,7 @@ def main():
     parser.add_argument("--dropout", type=float, default=0.3)
     parser.add_argument("--lambda_paratope", type=float, default=0.5)
     parser.add_argument("--lambda_contact", type=float, default=0.05)
-    parser.add_argument("--lambda_contrast", type=float, default=0.05)
+    parser.add_argument("--lambda_contrast", type=float, default=0.0)
     parser.add_argument("--contrast_margin", type=float, default=0.5)
     parser.add_argument("--patience", type=int, default=8)
     parser.add_argument("--seed", type=int, default=42)

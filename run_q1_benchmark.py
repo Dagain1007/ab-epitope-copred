@@ -83,10 +83,10 @@ def main():
         # plus AbLang-Fv comparison and controlled ablations (Contrastive, ContactMap, CrossAttn, 3D, Antigen-Only).
         configs = [
             ("Full_Model", "research_ab_epitope/data/embeddings_esm_ab.h5", [], True),
+            ("Full_Contrastive", "research_ab_epitope/data/embeddings_esm_ab.h5", ["--lambda_contrast", "0.05"], True),
             ("AbLang_Backbone", "research_ab_epitope/data/embeddings.h5", [], True),
-            ("No_Contrastive", "research_ab_epitope/data/embeddings_esm_ab.h5", ["--lambda_contrast", "0.0"], True),
-            ("No_ContactMap", "research_ab_epitope/data/embeddings_esm_ab.h5", ["--no_contact_map"], True),
-            ("No_CrossAttn", "research_ab_epitope/data/embeddings_esm_ab.h5", ["--no_cross_attn"], True),
+            ("No_ContactMap", "research_ab_epitope/data/embeddings_esm_ab.h5", ["--no_contact_map"], False),
+            ("No_CrossAttn", "research_ab_epitope/data/embeddings_esm_ab.h5", ["--no_cross_attn"], False),
             ("No_3D", "research_ab_epitope/data/embeddings_esm_ab.h5", ["--no_3d"], False),
             ("Antigen_Only", "research_ab_epitope/data/embeddings_esm_ab.h5", ["--antigen_only"], False),
         ]
