@@ -170,23 +170,29 @@ def contrastive_decoy_loss(
     ep_logits_decoy: torch.Tensor,
     ep_targets: torch.Tensor,
     ag_mask: torch.Tensor,
-    margin: float = 1.0,
+    margin: float = 0.5,
 ) -> torch.Tensor:
     """
-    Forces antibody-specificity on true epitope residues (ep_targets == 1):
-      1. Margin ranking loss: pushes cognate logit above decoy logit by `margin`.
-      2. Gentle decoy suppression on cognate epitope residues.
-    Does NOT penalize decoy logits outside the cognate epitope because a decoy
-    antibody could plausibly bind a different face of the antigen.
+    Mean-centered (rank-sensitive) contrastive antibody-specificity loss.
+    Centering logits per antigen prevents the model from cheating via a global
+    per-antibody scalar offset, forcing spatial probability redistribution on
+    the antigen surface when the query antibody changes.
     """
+    valid_f = ag_mask.float()
+    denom = valid_f.sum(dim=1, keepdim=True).clamp(min=1.0)
+    cog_f = ep_logits_cog.float()
+    dec_f = ep_logits_decoy.float()
+
+    cog_centered = cog_f - (cog_f * valid_f).sum(dim=1, keepdim=True) / denom
+    dec_centered = dec_f - (dec_f * valid_f).sum(dim=1, keepdim=True) / denom
+
     pos_mask = (ep_targets > 0.5) & ag_mask
     if not pos_mask.any():
-        return ep_logits_cog.new_tensor(0.0)
-    z_cog = ep_logits_cog[pos_mask].float()
-    z_dec = ep_logits_decoy[pos_mask].float()
-    margin_loss = F.softplus(z_dec - z_cog + margin).mean()
-    decoy_suppress = F.binary_cross_entropy_with_logits(z_dec, torch.zeros_like(z_dec), reduction="mean")
-    return margin_loss + 0.25 * decoy_suppress
+        return ep_logits_cog.new_tensor(0.0, dtype=torch.float32)
+
+    z_cog = cog_centered[pos_mask]
+    z_dec = dec_centered[pos_mask]
+    return F.softplus(z_dec - z_cog + margin).mean()
 
 
 @torch.no_grad()
@@ -236,9 +242,9 @@ def main():
     parser.add_argument("--weight_decay", type=float, default=5e-2)
     parser.add_argument("--dropout", type=float, default=0.3)
     parser.add_argument("--lambda_paratope", type=float, default=0.5)
-    parser.add_argument("--lambda_contact", type=float, default=0.5)
-    parser.add_argument("--lambda_contrast", type=float, default=0.4)
-    parser.add_argument("--contrast_margin", type=float, default=1.0)
+    parser.add_argument("--lambda_contact", type=float, default=0.05)
+    parser.add_argument("--lambda_contrast", type=float, default=0.05)
+    parser.add_argument("--contrast_margin", type=float, default=0.5)
     parser.add_argument("--patience", type=int, default=8)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--no_cross_attn", action="store_true")
