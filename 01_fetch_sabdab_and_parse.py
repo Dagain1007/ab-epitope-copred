@@ -11,6 +11,7 @@ import io
 import json
 import os
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -326,6 +327,34 @@ def main():
 
         pdb_cache = args.out.parent / "pdb_cache"
         pdb_cache.mkdir(parents=True, exist_ok=True)
+
+        # Prefetch missing PDB files in parallel for speed when max_sabdab is large
+        cand_ids = []
+        seen_ids = set()
+        for _, row in df.head(args.max_sabdab + 500).iterrows():
+            pdb_raw = str(row[col_pdb]).strip().lower()
+            pid = pdb_raw[-4:] if pdb_raw.startswith("pdb_") and len(pdb_raw) >= 8 else pdb_raw
+            if pid not in seen_ids and not (pdb_cache / f"{pid}.pdb").exists():
+                seen_ids.add(pid)
+                cand_ids.append(pid)
+
+        def _download_pdb(pid: str):
+            pfile = pdb_cache / f"{pid}.pdb"
+            if pfile.exists():
+                return
+            try:
+                req = urllib.request.Request(SABDAB_PDB_URL.format(pdb_id=pid.upper()), headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=20) as r:
+                    if r.status == 200:
+                        pfile.write_text(r.read().decode("utf-8", errors="ignore"), encoding="utf-8")
+            except Exception:
+                pass
+
+        if cand_ids:
+            print(f"Prefetching {len(cand_ids)} PDB structures with 8 workers...")
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                list(pool.map(_download_pdb, cand_ids))
+
         count = 0
         for _, row in df.iterrows():
             if count >= args.max_sabdab:

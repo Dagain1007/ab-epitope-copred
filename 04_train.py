@@ -101,11 +101,13 @@ def main():
     parser.add_argument("--h5_path", type=Path, default=Path("research_ab_epitope/data/embeddings.h5"))
     parser.add_argument("--out_dir", type=Path, default=Path("research_ab_epitope/checkpoints"))
     parser.add_argument("--ckpt_name", type=str, default="best_model.pt")
-    parser.add_argument("--epochs", type=int, default=20)
+    parser.add_argument("--epochs", type=int, default=25)
     parser.add_argument("--batch_size", type=int, default=4)
-    parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--weight_decay", type=float, default=5e-2)
+    parser.add_argument("--dropout", type=float, default=0.3)
     parser.add_argument("--lambda_paratope", type=float, default=0.5)
-    parser.add_argument("--patience", type=int, default=7)
+    parser.add_argument("--patience", type=int, default=10)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--no_cross_attn", action="store_true")
     parser.add_argument("--no_3d", action="store_true")
@@ -127,11 +129,13 @@ def main():
     model = AntibodyAntigenCoPredictor(
         ag_dim=ag_dim,
         ab_dim=ab_dim,
+        dropout=args.dropout,
         use_cross_attention=not args.no_cross_attn,
         use_3d_features=not args.no_3d,
     ).to(device)
     criterion = FocalLoss()
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-2)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=1e-6)
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -154,10 +158,13 @@ def main():
                 loss = loss_ep + args.lambda_paratope * loss_pa
 
             scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             scaler.step(optimizer)
             scaler.update()
             total_loss += float(loss.item())
 
+        scheduler.step()
         val_auroc, val_auprc = evaluate_loader(model, val_loader, device)
         print(f"Epoch {epoch:02d} | Loss: {total_loss/max(1,len(train_loader)):.4f} | Val AUROC: {val_auroc:.4f} | Val AUPRC: {val_auprc:.4f}")
         if val_auprc > best_auprc:
