@@ -1,7 +1,21 @@
 """
-Phase 3a: Multi-task 3D-Aware Antibody-Antigen Epitope-Paratope Co-Prediction Model.
-Includes 3D surface feature fusion + spatial k-NN message passing on antigen C-alpha graph.
+Phase 3a: Tri-Task 3D-Aware Antibody-Antigen Co-Prediction Model.
+Predicts:
+  1. Per-residue Epitope probabilities on Antigen
+  2. Per-residue Paratope probabilities on Antibody Fv (VH + VL)
+  3. Pairwise Residue-Residue Contact Map (L_ag x L_ab) with contact-guided
+     evidence pooling into the Epitope & Paratope heads to enforce true
+     antibody-specific complementarity.
+
+Also supports controlled ablations:
+  - antigen_only=True       (Antibody-Agnostic Deep Baseline)
+  - use_contact_map=False   (Bi-Task without Pairwise Contact Map supervision/pooling)
+  - use_cross_attention=False (Pooled antibody fusion)
+  - use_3d_features=False   (1D sequence-only)
 """
+
+import math
+from typing import Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -9,7 +23,7 @@ import torch.nn.functional as F
 
 
 class FocalLoss(nn.Module):
-    """Binary Focal Loss with mask support for padded sequences."""
+    """Binary Focal Loss with mask support for 1D or 2D padded tensors."""
 
     def __init__(self, alpha: float = 0.75, gamma: float = 2.0):
         super().__init__()
@@ -30,10 +44,9 @@ class Spatial3DLocalBlock(nn.Module):
     """
     Aggregates features from spatially adjacent antigen residues in 3D space
     using Gaussian-RBF distance weighting over C-alpha coordinates.
-    Captures conformational epitope patches that are distant in 1D sequence.
     """
 
-    def __init__(self, d_model: int, sigma: float = 8.0, dropout: float = 0.1):
+    def __init__(self, d_model: int, sigma: float = 8.0, dropout: float = 0.2):
         super().__init__()
         self.sigma = sigma
         self.msg_proj = nn.Linear(d_model, d_model)
@@ -45,11 +58,9 @@ class Spatial3DLocalBlock(nn.Module):
         self.dropout = nn.Dropout(dropout)
 
     def forward(self, ag_h: torch.Tensor, ag_ca: torch.Tensor, ag_valid_mask: torch.Tensor) -> torch.Tensor:
-        # ag_h: (B, L, D), ag_ca: (B, L, 3), ag_valid_mask: (B, L)
-        dists = torch.cdist(ag_ca.float(), ag_ca.float())  # (B, L, L)
+        dists = torch.cdist(ag_ca.float(), ag_ca.float())
         weights = torch.exp(-(dists ** 2) / (2.0 * (self.sigma ** 2)))
 
-        # Mask out padded positions and self-loops
         valid_pair = ag_valid_mask.unsqueeze(1) & ag_valid_mask.unsqueeze(2)
         eye = torch.eye(ag_h.shape[1], device=ag_h.device, dtype=torch.bool).unsqueeze(0)
         weights = weights.masked_fill(~valid_pair | eye, 0.0)
@@ -64,7 +75,7 @@ class Spatial3DLocalBlock(nn.Module):
 class BidirectionalCrossAttentionBlock(nn.Module):
     """One block of bidirectional Antigen <-> Antibody cross-attention + FFN."""
 
-    def __init__(self, d_model: int, n_heads: int = 8, dropout: float = 0.1):
+    def __init__(self, d_model: int, n_heads: int = 8, dropout: float = 0.2):
         super().__init__()
         self.ag_to_ab = nn.MultiheadAttention(d_model, n_heads, dropout=dropout, batch_first=True)
         self.ab_to_ag = nn.MultiheadAttention(d_model, n_heads, dropout=dropout, batch_first=True)
@@ -109,25 +120,31 @@ class BidirectionalCrossAttentionBlock(nn.Module):
 
 class AntibodyAntigenCoPredictor(nn.Module):
     """
-    3D-aware Dual-encoder + Bidirectional Cross-Attention model predicting
-    per-residue Epitope (Antigen) and Paratope (Antibody) probabilities.
+    Tri-Task 3D-Aware Dual-Encoder + Bidirectional Cross-Attention +
+    Pairwise Contact-Map Evidence model.
     """
 
     def __init__(
         self,
         ag_dim: int,
         ab_dim: int,
-        geom_dim: int = 8,
+        geom_dim: int = 10,
         d_model: int = 256,
+        d_pair: int = 64,
         n_heads: int = 8,
         n_layers: int = 2,
-        dropout: float = 0.2,
+        dropout: float = 0.3,
         use_cross_attention: bool = True,
         use_3d_features: bool = True,
+        use_contact_map: bool = True,
+        antigen_only: bool = False,
     ):
         super().__init__()
-        self.use_cross_attention = use_cross_attention
+        self.antigen_only = antigen_only
+        self.use_cross_attention = use_cross_attention and (not antigen_only)
         self.use_3d_features = use_3d_features
+        self.use_contact_map = use_contact_map and (not antigen_only)
+        self.d_pair = d_pair
 
         ag_in_dim = ag_dim + geom_dim if use_3d_features else ag_dim
         self.ag_proj = nn.Sequential(
@@ -135,24 +152,52 @@ class AntibodyAntigenCoPredictor(nn.Module):
             nn.LayerNorm(d_model),
             nn.Dropout(dropout),
         )
-        self.ab_proj = nn.Sequential(
-            nn.Linear(ab_dim, d_model),
-            nn.LayerNorm(d_model),
-            nn.Dropout(dropout),
-        )
-        # 4 region types: 0=Framework, 1=CDR1, 2=CDR2, 3=CDR3
-        self.cdr_emb = nn.Embedding(4, d_model)
-
         if use_3d_features:
             self.spatial_3d = Spatial3DLocalBlock(d_model, sigma=8.0, dropout=dropout)
 
-        if use_cross_attention:
-            self.blocks = nn.ModuleList([
-                BidirectionalCrossAttentionBlock(d_model, n_heads=n_heads, dropout=dropout)
-                for _ in range(n_layers)
-            ])
-        else:
-            self.ag_fuse = nn.Linear(d_model * 2, d_model)
+        if not antigen_only:
+            self.ab_proj = nn.Sequential(
+                nn.Linear(ab_dim, d_model),
+                nn.LayerNorm(d_model),
+                nn.Dropout(dropout),
+            )
+            # 4 region types: 0=Framework, 1=CDR1, 2=CDR2, 3=CDR3
+            self.cdr_emb = nn.Embedding(4, d_model)
+
+            if self.use_cross_attention:
+                self.blocks = nn.ModuleList([
+                    BidirectionalCrossAttentionBlock(d_model, n_heads=n_heads, dropout=dropout)
+                    for _ in range(n_layers)
+                ])
+            else:
+                self.ag_fuse = nn.Linear(d_model * 2, d_model)
+
+            if self.use_contact_map:
+                self.ag_pair_proj = nn.Sequential(
+                    nn.Linear(d_model, d_pair),
+                    nn.LayerNorm(d_pair),
+                    nn.GELU(),
+                    nn.Linear(d_pair, d_pair),
+                )
+                self.ab_pair_proj = nn.Sequential(
+                    nn.Linear(d_model, d_pair),
+                    nn.LayerNorm(d_pair),
+                    nn.GELU(),
+                    nn.Linear(d_pair, d_pair),
+                )
+                self.pair_bias = nn.Parameter(torch.tensor(-3.0))
+                self.ep_pair_fuse = nn.Sequential(
+                    nn.Linear(d_model * 2 + 2, d_model),
+                    nn.LayerNorm(d_model),
+                    nn.GELU(),
+                    nn.Dropout(dropout),
+                )
+                self.pa_pair_fuse = nn.Sequential(
+                    nn.Linear(d_model * 2 + 2, d_model),
+                    nn.LayerNorm(d_model),
+                    nn.GELU(),
+                    nn.Dropout(dropout),
+                )
 
         self.epitope_head = nn.Sequential(
             nn.Linear(d_model, d_model // 2),
@@ -174,9 +219,9 @@ class AntibodyAntigenCoPredictor(nn.Module):
         cdr_mask: torch.Tensor,
         ag_valid_mask: torch.Tensor,
         ab_valid_mask: torch.Tensor,
-        ag_geom: torch.Tensor = None,
-        ag_ca: torch.Tensor = None,
-    ):
+        ag_geom: Optional[torch.Tensor] = None,
+        ag_ca: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
         if self.use_3d_features and ag_geom is not None:
             ag_in = torch.cat([ag_emb, ag_geom], dim=-1)
         else:
@@ -185,6 +230,11 @@ class AntibodyAntigenCoPredictor(nn.Module):
         ag_h = self.ag_proj(ag_in)
         if self.use_3d_features and ag_ca is not None:
             ag_h = self.spatial_3d(ag_h, ag_ca, ag_valid_mask)
+
+        if self.antigen_only:
+            ep_logits = self.epitope_head(ag_h).squeeze(-1)
+            pa_logits = torch.zeros(ab_emb.shape[0], ab_emb.shape[1], device=ag_h.device, dtype=ep_logits.dtype)
+            return ep_logits, pa_logits, None
 
         ab_h = self.ab_proj(ab_emb) + self.cdr_emb(cdr_mask.clamp(0, 3))
 
@@ -198,6 +248,33 @@ class AntibodyAntigenCoPredictor(nn.Module):
             ab_pool = (ab_h * ab_valid_f).sum(dim=1, keepdim=True) / ab_valid_f.sum(dim=1, keepdim=True).clamp(min=1.0)
             ag_h = F.gelu(self.ag_fuse(torch.cat([ag_h, ab_pool.expand_as(ag_h)], dim=-1)))
 
+        contact_logits: Optional[torch.Tensor] = None
+        if self.use_contact_map:
+            ag_p = self.ag_pair_proj(ag_h)
+            ab_p = self.ab_pair_proj(ab_h)
+            contact_logits = torch.bmm(ag_p, ab_p.transpose(1, 2)) / math.sqrt(self.d_pair) + self.pair_bias
+
+            # Mask padded partner positions before contact-guided evidence pooling
+            c_for_ag = contact_logits.float().masked_fill(~ab_valid_mask.unsqueeze(1), -1e4)
+            ag_max_c = c_for_ag.max(dim=-1, keepdim=True).values.clamp(min=-10.0, max=10.0)
+            k_ab = min(5, ab_h.shape[1])
+            ag_top_p = torch.sigmoid(c_for_ag).topk(k=k_ab, dim=-1).values.mean(dim=-1, keepdim=True)
+            ag_attn_w = torch.softmax(c_for_ag, dim=-1).to(ab_h.dtype)
+            ag_ctx = torch.bmm(ag_attn_w, ab_h)
+            ag_h = ag_h + self.ep_pair_fuse(
+                torch.cat([ag_h, ag_ctx, ag_max_c.to(ag_h.dtype), ag_top_p.to(ag_h.dtype)], dim=-1)
+            )
+
+            c_for_ab = contact_logits.float().masked_fill(~ag_valid_mask.unsqueeze(2), -1e4)
+            ab_max_c = c_for_ab.max(dim=1).values.unsqueeze(-1).clamp(min=-10.0, max=10.0)
+            k_ag = min(5, ag_h.shape[1])
+            ab_top_p = torch.sigmoid(c_for_ab).topk(k=k_ag, dim=1).values.mean(dim=1).unsqueeze(-1)
+            ab_attn_w = torch.softmax(c_for_ab.transpose(1, 2), dim=-1).to(ag_h.dtype)
+            ab_ctx = torch.bmm(ab_attn_w, ag_h)
+            ab_h = ab_h + self.pa_pair_fuse(
+                torch.cat([ab_h, ab_ctx, ab_max_c.to(ab_h.dtype), ab_top_p.to(ab_h.dtype)], dim=-1)
+            )
+
         ep_logits = self.epitope_head(ag_h).squeeze(-1)
         pa_logits = self.paratope_head(ab_h).squeeze(-1)
-        return ep_logits, pa_logits
+        return ep_logits, pa_logits, contact_logits
